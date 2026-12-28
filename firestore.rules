@@ -1,0 +1,427 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function hasProfile() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    // The site's owner: role set by hand in the Firebase console. Manages Festive events ONLY; it opens nobody's workspace.
+    function isAdmin() { return hasProfile() && profile().role == 'admin'; }
+
+    // ---------- helpers: workspaces and boards ----------
+    // Every board belongs to a workspace, and all access comes from being a member of that workspace.
+    // Each person's own workspace and Main board use their uid as document id.
+    function wsPath(wid) { return /databases/$(database)/documents/workspaces/$(wid); }
+    function boardPath(bid) { return /databases/$(database)/documents/boards/$(bid); }
+    function taskPath(tid) { return /databases/$(database)/documents/tasks/$(tid); }
+    function wsData(wid) { return get(wsPath(wid)).data; }
+    // A SUPER PRIVATE workspace: every member has the owner's powers, and it has team chat.
+    function wsIsPrivate(w) { return w.get('superPrivate', false) == true; }
+    // 'admin' | 'member' | 'viewer' | 'none'
+    function wsRoleOf(w) {
+      return (wsIsPrivate(w) && request.auth.uid in w.members) ? 'admin' : w.members.get(request.auth.uid, 'none');
+    }
+    function wsRole(wid) { return wsRoleOf(wsData(wid)); }
+    // A workspace admin is admin on every board of the workspace; otherwise the board's own role for the person
+    // (set by a board admin) or their workspace role.
+    function boardRole(bid) {
+      let b = get(boardPath(bid)).data;
+      let r = wsRole(b.workspaceId);
+      return r == 'none' ? 'none' : (r == 'admin' ? 'admin' : b.get('members', {}).get(request.auth.uid, r));
+    }
+    function membersOk(w) {
+      return w.members.keys().toSet() == w.memberIds.toSet()
+        && w.memberIds.size() <= 100
+        && w.members.values().hasOnly(['admin', 'member', 'viewer']);
+    }
+    // the owner always stays an admin member of their own workspace
+    function ownerStays(w) { return w.members.get(w.createdBy, 'none') == 'admin'; }
+    function nameOk(d) { return d.name is string && d.name.size() > 0 && d.name.size() <= 80; }
+
+    // ---------- helpers: tasks (t = the task's data) ----------
+    // Any member of the board's workspace reads (a viewer too); admins and members change things.
+    function canReadTask(t) { return boardRole(t.boardId) != 'none'; }
+    function canEditTask(t) { return boardRole(t.boardId) in ['admin', 'member']; }
+    function canModerateTask(t) { return boardRole(t.boardId) == 'admin'; }
+    // a stored workspaceId must be the real workspace of the task's board (it cannot be faked)
+    function workspaceStampOk(d) {
+      return d.get('workspaceId', get(boardPath(d.boardId)).data.workspaceId) == get(boardPath(d.boardId)).data.workspaceId;
+    }
+    // Fields nobody may change on a task
+    function changesLockedTaskField() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['createdBy', 'createdAt']);
+    }
+    // 18 Nov 2026: the due date history (dueHistory) only grows, by ONE entry made by the person saving, in the same
+    // write as a due date change; earlier entries never change. At most 50 entries (src/utils/dueHistory.js).
+    function dueHistoryOk() {
+      let before = resource.data.get('dueHistory', []);
+      let after = request.resource.data.get('dueHistory', []);
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      return !keys.hasAny(['dueHistory'])
+        || (after is list && after.size() == before.size() + 1 && after.size() <= 50
+            && keys.hasAny(['dueDate'])
+            && (before.size() == 0 || after[0:before.size()] == before)
+            && after[before.size()].by == request.auth.uid
+            && after[before.size()].keys().hasOnly(['from', 'to', 'by', 'byName', 'at']));
+    }
+    // the task's activity counter only ever goes up by one, together with a new activity record
+    function seqStepOk() {
+      return request.resource.data.get('activitySeq', 0) in [resource.data.get('activitySeq', 0), resource.data.get('activitySeq', 0) + 1];
+    }
+
+    // ---------- users ----------
+    // A profile can be opened by somebody who knows the person's uid (people who share a workspace), never listed.
+    match /users/{uid} {
+      allow get: if signedIn();
+      allow list: if false;
+      // each person makes their own, once, with a confirmed email and no special role
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && request.resource.data.keys().hasOnly(['name', 'email', 'role', 'createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == 'user'
+        && request.resource.data.createdAt == request.time;
+      // an allow-list, so role and email can never be self-edited
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photo', 'timezone', 'landingPage'])
+        && request.resource.data.get('displayName', '').size() <= 60
+        && request.resource.data.get('timezone', '').size() <= 60
+        && request.resource.data.get('photo', '').size() < 40000
+        && request.resource.data.get('landingPage', 'dashboard') in ['dashboard', 'board', 'list', 'my-tasks'];
+      allow delete: if false;
+    }
+
+    // ---------- emails/{email} = { uid }: finds one person by their exact address, to invite them. Never listed ----------
+    match /emails/{email} {
+      allow get: if hasProfile();
+      allow list, delete: if false;
+      allow create, update: if signedIn() && request.auth.token.email_verified == true
+        && email == request.auth.token.email.lower()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid;
+    }
+
+    // ---------- board columns ----------
+    match /columns/{id} {
+      allow read: if signedIn() && boardRole(resource.data.boardId) != 'none';
+      allow create: if hasProfile() && boardRole(request.resource.data.boardId) == 'admin';
+      allow update: if hasProfile() && request.resource.data.boardId == resource.data.boardId
+        && (boardRole(resource.data.boardId) == 'admin'
+          // anyone who can work on the board may drag a column into a new place (only its position changes)
+          || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['position'])
+              && boardRole(resource.data.boardId) == 'member'));
+      allow delete: if hasProfile() && boardRole(resource.data.boardId) == 'admin';
+    }
+
+    // ---------- tasks ----------
+    match /tasks/{id} {
+      allow read: if signedIn() && canReadTask(resource.data);
+
+      allow create: if hasProfile()
+        && request.resource.data.createdBy == request.auth.uid
+        && canEditTask(request.resource.data)
+        && workspaceStampOk(request.resource.data)
+        && request.resource.data.get('activitySeq', 0) in [0, 1]
+        && request.resource.data.get('attachments', []).size() <= 30
+        && request.resource.data.get('blockedBy', []).size() <= 20;
+
+      // Moving a task to another board needs the right to add tasks on BOTH boards (so a workspace you are not in stays closed).
+      allow update: if hasProfile() && !changesLockedTaskField()
+        && seqStepOk() && dueHistoryOk()
+        && request.resource.data.get('attachments', []).size() <= 30
+        && request.resource.data.get('blockedBy', []).size() <= 20 // dependencies (26 Nov 2026)
+        && (request.resource.data.boardId == resource.data.boardId || canEditTask(request.resource.data))
+        && workspaceStampOk(request.resource.data)
+        && canEditTask(resource.data);
+
+      allow delete: if hasProfile() && (boardRole(resource.data.boardId) == 'admin'
+        || (boardRole(resource.data.boardId) == 'member' && resource.data.createdBy == request.auth.uid));
+    }
+
+    // ---------- files uploaded to a task: kept in Firestore in pieces (see src/utils/files.js) ----------
+    // They follow the task: whoever can read the task can open them, whoever can edit the task can add or remove them.
+    function filePath(tid, fid) { return /databases/$(database)/documents/tasks/$(tid)/files/$(fid); }
+    function canEditTaskId(tid) { return exists(taskPath(tid)) && canEditTask(get(taskPath(tid)).data); }
+    match /tasks/{tid}/files/{fid} {
+      allow read: if signedIn() && exists(taskPath(tid)) && canReadTask(get(taskPath(tid)).data);
+      allow create: if hasProfile() && canEditTaskId(tid)
+        && request.resource.data.keys().hasOnly(['name', 'type', 'size', 'kind', 'chunks', 'complete', 'thumb', 'addedBy', 'createdAt'])
+        && request.resource.data.addedBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.complete == false
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 120
+        && request.resource.data.type is string && request.resource.data.type.size() <= 120
+        && request.resource.data.kind is string && request.resource.data.kind.size() <= 20
+        && request.resource.data.size is int && request.resource.data.size > 0 && request.resource.data.size <= 5242880
+        && request.resource.data.chunks is int && request.resource.data.chunks > 0 && request.resource.data.chunks <= 10
+        && (!('thumb' in request.resource.data) || (request.resource.data.thumb is string && request.resource.data.thumb.size() <= 20000));
+      // the uploader marks the file finished once every piece is saved
+      allow update: if hasProfile() && resource.data.addedBy == request.auth.uid && canEditTaskId(tid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['complete'])
+        && request.resource.data.complete == true;
+      allow delete: if hasProfile() && (!existsAfter(taskPath(tid)) || canEditTaskId(tid) || resource.data.addedBy == request.auth.uid);
+
+      match /chunks/{n} {
+        allow read: if signedIn() && exists(taskPath(tid)) && canReadTask(get(taskPath(tid)).data);
+        // pieces can only be added by the uploader, while the file is still being uploaded, and never changed afterwards
+        allow create: if hasProfile() && exists(filePath(tid, fid))
+          && get(filePath(tid, fid)).data.addedBy == request.auth.uid
+          && get(filePath(tid, fid)).data.complete == false
+          && n.matches('[0-9]{1,2}') && int(n) < get(filePath(tid, fid)).data.chunks
+          && request.resource.data.keys().hasOnly(['data'])
+          && request.resource.data.data is string && request.resource.data.data.size() <= 700000;
+        allow delete: if hasProfile() && (!existsAfter(taskPath(tid)) || canEditTaskId(tid)
+          || !exists(filePath(tid, fid)) || get(filePath(tid, fid)).data.addedBy == request.auth.uid);
+      }
+    }
+
+    // ---------- task comments: they follow the task, so anyone who cannot read the task cannot read its comments ----------
+    match /tasks/{tid}/comments/{cid} {
+      allow read: if signedIn() && exists(taskPath(tid)) && canReadTask(get(taskPath(tid)).data);
+      allow create: if hasProfile() && exists(taskPath(tid)) && canEditTask(get(taskPath(tid)).data)
+        && request.resource.data.keys().hasOnly(['text', 'userId', 'userName', 'createdAt', 'mentions'])
+        && request.resource.data.get('mentions', []) is list && request.resource.data.get('mentions', []).size() <= 10
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.userName in [profile().get('displayName', ''), profile().get('name', '')]
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000;
+      // an author edits only the text of their own comment
+      allow update: if hasProfile() && exists(taskPath(tid)) && canEditTask(get(taskPath(tid)).data)
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
+        && request.resource.data.get('editedAt', request.time) == request.time
+        && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000;
+      // the author, a moderator of the task, or anyone once the task itself is gone (cleaning up)
+      allow delete: if hasProfile() && (
+        !existsAfter(taskPath(tid))
+        || (exists(taskPath(tid)) && (resource.data.userId == request.auth.uid || canModerateTask(get(taskPath(tid)).data))));
+    }
+
+    // ---------- workspaces: members (uid -> role) live on the workspace document ----------
+    match /workspaces/{wid} {
+      allow read: if signedIn() && request.auth.uid in resource.data.memberIds;
+      // Anyone creates workspaces (random id, or their uid for their own first one) and becomes the owner
+      allow create: if hasProfile() && (wid.size() == 20 || wid == request.auth.uid)
+        && request.resource.data.createdBy == request.auth.uid
+        && nameOk(request.resource.data)
+        && request.resource.data.get('superPrivate', false) is bool
+        && membersOk(request.resource.data) && ownerStays(request.resource.data);
+      function leaving() { // a member may always take themselves out, and change nothing else
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberIds', 'updatedAt'])
+          && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid])
+          && !(request.auth.uid in request.resource.data.members);
+      }
+      allow update: if hasProfile()
+        && (wsRoleOf(resource.data) == 'admin' || leaving())
+        && request.resource.data.createdBy == resource.data.createdBy
+        && nameOk(request.resource.data)
+        && request.resource.data.get('superPrivate', false) is bool
+        && membersOk(request.resource.data) && ownerStays(request.resource.data)
+        // only the owner switches Super Private on or off
+        && (wsIsPrivate(request.resource.data) == wsIsPrivate(resource.data) || resource.data.createdBy == request.auth.uid);
+      // Workspaces are archived, not deleted; only the owner could remove one
+      allow delete: if signedIn() && resource.data.createdBy == request.auth.uid;
+
+      // ----- team chat: ONLY in a Super Private workspace, and ONLY for its members -----
+      // "Everyone" channel = workspaces/{wid}/messages. Group chats and direct messages = workspaces/{wid}/chats/{cid} (+ /messages),
+      // visible only to the people listed in the chat's memberIds, who must also still be members of the workspace.
+      function chatMember() {
+        return signedIn() && wsData(wid).get('superPrivate', false) == true && request.auth.uid in wsData(wid).get('memberIds', []);
+      }
+      // a sticker is an emoji, or a link to a picture on the web (an https address). Never picture data.
+      function stickerOk(s) {
+        return s == null || (s is map && s.keys().size() == 1
+          && (('emoji' in s && s.emoji is string && s.emoji.size() > 0 && s.emoji.size() <= 16)
+              || ('url' in s && s.url is string && s.url.matches('^https://[^ ]{4,490}$'))));
+      }
+      function messageOk() {
+        return request.resource.data.keys().hasOnly(['text', 'userId', 'userName', 'createdAt', 'mentions', 'sticker'])
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.userName in [profile().get('displayName', ''), profile().get('name', '')]
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.get('text', '') is string && request.resource.data.get('text', '').size() <= 1000
+          && (request.resource.data.get('text', '').size() > 0 || request.resource.data.keys().hasAny(['sticker']))
+          && request.resource.data.get('mentions', []) is list && request.resource.data.get('mentions', []).size() <= 10
+          && stickerOk(request.resource.data.get('sticker', null));
+      }
+      match /messages/{mid} {
+        allow read: if chatMember();
+        allow create: if hasProfile() && chatMember() && messageOk();
+        // you delete your own message; a workspace admin deletes any
+        allow delete: if chatMember() && (resource.data.userId == request.auth.uid || wsRoleOf(wsData(wid)) == 'admin');
+      }
+
+      match /chats/{cid} {
+        // people in a chat must be members of the workspace; a group has 2 to 50 people, a direct message exactly 2
+        function chatShapeOk(d) {
+          return d.memberIds is list && d.memberIds.size() >= 2 && d.memberIds.size() <= 50
+            && d.memberIds.hasOnly(wsData(wid).get('memberIds', []))
+            && request.auth.uid in d.memberIds
+            && d.type in ['group', 'dm']
+            && (d.type == 'group' ? (d.name is string && d.name.size() > 0 && d.name.size() <= 60) : d.memberIds.size() == 2);
+        }
+        allow read: if chatMember() && request.auth.uid in resource.data.memberIds;
+        allow create: if hasProfile() && chatMember()
+          && request.resource.data.keys().hasOnly(['type', 'name', 'memberIds', 'createdBy', 'createdAt'])
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && chatShapeOk(request.resource.data);
+        // only the person who made a group renames it or changes who is in it (a direct message never changes)
+        allow update: if chatMember() && resource.data.type == 'group' && resource.data.createdBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'memberIds'])
+          && chatShapeOk(request.resource.data);
+        allow delete: if chatMember() && resource.data.createdBy == request.auth.uid;
+
+        match /messages/{mid} {
+          function inChat() { return chatMember() && request.auth.uid in get(/databases/$(database)/documents/workspaces/$(wid)/chats/$(cid)).data.memberIds; }
+          allow read: if inChat();
+          allow create: if hasProfile() && inChat() && messageOk();
+          // your own message, or any message in a chat you made
+          allow delete: if inChat() && (resource.data.userId == request.auth.uid
+            || get(/databases/$(database)/documents/workspaces/$(wid)/chats/$(cid)).data.createdBy == request.auth.uid);
+        }
+      }
+    }
+
+    // ---------- boards ----------
+    match /boards/{bid} {
+      // resource == null: asking whether a board exists (each person's Main board is made at their first sign-in)
+      allow read: if signedIn() && (resource == null || wsRole(resource.data.workspaceId) != 'none');
+      // Workspace admins create boards (random id, or their uid for their own Main board)
+      allow create: if hasProfile()
+        && request.resource.data.createdBy == request.auth.uid
+        && nameOk(request.resource.data)
+        && (bid.size() == 20 || bid == request.auth.uid)
+        && wsRole(request.resource.data.workspaceId) == 'admin';
+      // Workspace admins and board admins (a board-level role) manage the board and its members
+      allow update: if hasProfile()
+        && request.resource.data.workspaceId == resource.data.workspaceId
+        && request.resource.data.createdBy == resource.data.createdBy
+        && nameOk(request.resource.data)
+        && (wsRole(resource.data.workspaceId) == 'admin'
+            || (wsRole(resource.data.workspaceId) != 'none' && resource.data.get('members', {}).get(request.auth.uid, 'none') == 'admin'));
+      allow delete: if hasProfile() && wsRole(resource.data.workspaceId) == 'admin';
+    }
+
+    // ---------- activity log: at most 15 records per task ----------
+    // A record's ID is "<taskId>_<slot>" with slot 0..14 (slot = (seq - 1) % 15), so a task can never hold more than
+    // 15 records: the 16th overwrites the oldest one. A record is only accepted when the task's counter (activitySeq)
+    // moves up by exactly 1 in the SAME write, which also means two people saving at the same moment cannot both claim
+    // the same record. The write is allowed only if the person was allowed to write the task itself.
+    // (Records written before this rule have random IDs; they can be read, and removed once they are beyond the newest 15.)
+    function isSlotId(id) { return id.matches('^[^_]+_([0-9]|1[0-4])$'); }
+    function slotOk(id, d) {
+      let p = id.split('_');
+      return p.size() == 2 && p[0] == d.taskId && d.seq is int && d.seq >= 1 && p[1] == string((d.seq - 1) % 15);
+    }
+    function seqAdvanced(tid, seq) {
+      return existsAfter(taskPath(tid))
+        && getAfter(taskPath(tid)).data.get('activitySeq', 0) == seq
+        && seq == (exists(taskPath(tid)) ? get(taskPath(tid)).data.get('activitySeq', 0) : 0) + 1;
+    }
+    match /task_activities/{id} {
+      allow read: if signedIn() && exists(taskPath(resource.data.taskId)) && canReadTask(get(taskPath(resource.data.taskId)).data);
+      allow create, update: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && slotOk(id, request.resource.data)
+        && seqAdvanced(request.resource.data.taskId, request.resource.data.seq);
+      allow delete: if signedIn() && (
+        !existsAfter(taskPath(resource.data.taskId))
+        || (!isSlotId(id) && exists(taskPath(resource.data.taskId)) && canEditTask(get(taskPath(resource.data.taskId)).data)));
+    }
+
+
+    // ---------- notifications (the bell): each person has their own list ----------
+    // Someone may add one for a person who shares the named workspace with them, only as themselves and only in the allowed shape.
+    // The owner reads their list, marks a notification read (only the `read` field can change) and deletes.
+    match /users/{uid}/notifications/{nid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if hasProfile() && request.auth.uid != uid
+        && request.auth.uid in wsData(request.resource.data.workspaceId).memberIds
+        && uid in wsData(request.resource.data.workspaceId).memberIds
+        && request.resource.data.keys().hasOnly(['type', 'title', 'body', 'taskId', 'boardId', 'workspaceId', 'byId', 'byName', 'read', 'createdAt'])
+        && request.resource.data.keys().hasAll(['type', 'title', 'byId', 'read', 'createdAt'])
+        && request.resource.data.type in ['assigned', 'comment', 'mention', 'moved', 'completed', 'workspace_added']
+        && request.resource.data.byId == request.auth.uid
+        && request.resource.data.byName in [profile().get('displayName', ''), profile().get('name', '')]
+        && request.resource.data.read == false
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.title is string && request.resource.data.title.size() <= 160
+        && request.resource.data.get('body', '') is string && request.resource.data.get('body', '').size() <= 220;
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+        && request.resource.data.read is bool;
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    // ---------- my devices for desktop pop-ups: each holds one browser's push address, private to its owner ----------
+    match /users/{uid}/devices/{did} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['token', 'agent', 'createdAt', 'updatedAt'])
+        && request.resource.data.token is string && request.resource.data.token.size() > 20 && request.resource.data.token.size() <= 600
+        && request.resource.data.get('agent', '') is string && request.resource.data.get('agent', '').size() <= 200
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    // ---------- my chat stickers (links to pictures): private to their owner ----------
+    match /users/{uid}/stickers/{sid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['url', 'createdAt'])
+        && request.resource.data.url is string && request.resource.data.url.matches('^https://[^ ]{4,490}$')
+        && request.resource.data.createdAt == request.time;
+    }
+
+    // ---------- appearance settings: private to their owner ----------
+    match /users/{uid}/settings/{docId} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    // ---------- background images (small, already shrunk): private to their owner ----------
+    match /users/{uid}/backgrounds/{imageId} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.data is string
+        && request.resource.data.data.size() < 900000;
+    }
+
+    // ---------- dashboards: private to their owner ----------
+    match /dashboards/{id} {
+      allow read: if signedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if signedIn() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---------- festive companion (25 Nov 2026) ----------
+    // festive/settings: the switches for the whole site. Everyone signed in reads them; only the site's owner changes them.
+    match /festive/{docId} {
+      allow read: if hasProfile();
+      allow write: if isAdmin() && docId == 'settings';
+    }
+    // festive_events/{id}: one special day. audience 'all' = everyone; 'selected' = only the people in audienceIds
+    // (the site's owner picks them). Nobody else can even read a 'selected' event.
+    match /festive_events/{id} {
+      allow read: if isAdmin()
+        || (hasProfile() && (resource.data.audience == 'all' || request.auth.uid in resource.data.audienceIds));
+      allow create, update: if isAdmin()
+        && request.resource.data.audience in ['all', 'selected']
+        && request.resource.data.audienceIds is list
+        && request.resource.data.audienceIds.size() <= 500
+        && request.resource.data.name is string && request.resource.data.name.size() <= 60;
+      allow delete: if isAdmin();
+    }
+    // (each person's wardrobe, pop-ups seen and birthday live in users/{uid}/settings/festive: the settings rule above)
+
+    // ---------- reserved for the next phases ----------
+    match /{collection}/{id} {
+      allow read, write: if false;
+    }
+  }
+}
